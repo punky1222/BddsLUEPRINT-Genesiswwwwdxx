@@ -1,9 +1,98 @@
 
-      - name: Find ZIP file
+name: BLUEPRINT PROTO - Milestone 23 Build
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Sega Genesis ROM
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Find Milestone 23 ZIP
+        shell: bash
         run: |
-          echo "Repository location:"
-          pwd
-          echo "Repository files:"
-          ls -la
-          echo "Searching for ZIP files:"
-          find . -type f -iname "*.zip" -print
+          echo "Searching repository for project ZIP..."
+          ZIP_PATH=$(find . -type f -iname 'BLUEPRINT_PROTO_Milestone23*.zip' -print -quit)
+
+          if [ -z "$ZIP_PATH" ]; then
+            echo "::error::Milestone 23 ZIP was not found!"
+            echo "Files in repository:"
+            find . -maxdepth 4 -type f
+            exit 1
+          fi
+
+          echo "Found: $ZIP_PATH"
+          echo "ZIP_PATH=$ZIP_PATH" >> "$GITHUB_ENV"
+
+      - name: Extract project
+        shell: bash
+        run: |
+          mkdir -p source
+          unzip -q "$ZIP_PATH" -d source
+
+          echo "Extracted project files:"
+          find source -maxdepth 4 -type f | head -100
+
+      - name: Locate SGDK project
+        shell: bash
+        run: |
+          PROJECT_DIR=$(find source -type d -name blueprint_work -print -quit)
+
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "::error::Could not find blueprint_work directory!"
+            find source -maxdepth 5 -type d
+            exit 1
+          fi
+
+          if [ ! -f "$PROJECT_DIR/res/resources.res" ]; then
+            echo "::error::SGDK resources file is missing!"
+            exit 1
+          fi
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Project directory: $PROJECT_DIR"
+
+      - name: Prepare permissions
+        run: |
+          chmod -R a+rwX "$PROJECT_DIR"
+
+      - name: Build with SGDK
+        shell: bash
+        run: |
+          docker pull registry.gitlab.com/doragasu/docker-sgdk:v2.11-mw
+
+          docker run --rm \
+            --user 0:0 \
+            -v "$GITHUB_WORKSPACE/$PROJECT_DIR:/m68k" \
+            -w /m68k \
+            registry.gitlab.com/doragasu/docker-sgdk:v2.11-mw
+
+      - name: Check ROM output
+        shell: bash
+        run: |
+          if [ ! -f "$PROJECT_DIR/out/rom.bin" ]; then
+            echo "::error::ROM was not generated!"
+            echo "Build output:"
+            find "$PROJECT_DIR" -maxdepth 3 -type f
+            exit 1
+          fi
+
+          ls -lh "$PROJECT_DIR/out/rom.bin"
+
+      - name: Upload Genesis ROM
+        uses: actions/upload-artifact@v4
+        with:
+          name: BLUEPRINT-PROTO-Milestone23-ROM
+          path: ${{ env.PROJECT_DIR }}/out/rom.bin
+          if-no-files-found: error
+          retention-days: 14
