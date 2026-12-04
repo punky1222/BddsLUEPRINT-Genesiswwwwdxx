@@ -1,45 +1,8 @@
-name: BLUEPRINT PROTO - Milestone 23 Genesis Build
-
-on:
-  push:
-  workflow_dispatch:
-
-permissions:
-  contents: read
-
-jobs:
-  build:
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Install unzip
-        run: sudo apt-get update && sudo apt-get install -y unzip
-
-      - name: Extract Milestone 23 source
+      - name: Find ZIP file
         run: |
-          test -f BLUEPRINT_PROTO_Milestone23.zip
-          mkdir -p source
-          unzip -q BLUEPRINT_PROTO_Milestone23.zip -d source
-
-      - name: Prepare source permissions
-        run: |
-          chmod -R a+rwX source/BLUEPRINT_PROTO_Milestone23_Source/blueprint_work
-
-      - name: Build Genesis ROM with SGDK
-        working-directory: source/BLUEPRINT_PROTO_Milestone23_Source/blueprint_work
-        run: |
-          docker run --rm \
-            --user 0:0 \
-            -v "$PWD:/m68k" \
-            -w /m68k \
-            registry.gitlab.com/doragasu/docker-sgdk:v2.11-mw
-
-      - name: Upload ROM artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: BLUEPRINT-PROTO-Milestone23-ROM
-          path: source/BLUEPRINT_PROTO_Milestone23_Source/blueprint_work/out/rom.bin
-          if-no-files-found: error
+          echo "Repository location:"
+          pwd
+          echo "Repository files:"
+          ls -la
+          echo "Searching for ZIP files:"
+          find . -type f -iname "*.zip" -print
