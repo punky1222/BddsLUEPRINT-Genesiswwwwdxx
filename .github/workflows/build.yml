@@ -1,0 +1,34 @@
+
+name: Build Genesis ROM
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download source
+        uses: actions/checkout@v4
+
+      - name: Extract Milestone 27
+        run: |
+          unzip -q BLUEPRINT_PROTO_Milestone27_Animation_Completion.zip -d source
+
+      - name: Compile Genesis ROM
+        run: |
+          cd source/BLUEPRINT_PROTO_Milestone23_Source/blueprint_work
+          docker run --rm \
+            -v "$PWD:/m68k" \
+            registry.gitlab.com/doragasu/docker-sgdk:v2.11-mw
+
+      - name: Upload ROM
+        uses: actions/upload-artifact@v4
+        with:
+          name: blueprint-genesis-rom
+          path: source/BLUEPRINT_PROTO_Milestone23_Source/blueprint_work/out/rom.bin
