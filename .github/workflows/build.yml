@@ -1,9 +1,14 @@
 
-name: BLUEPRINT PROTO - Milestone 23 Build
+name: Universal SGDK ROM Builder
 
 on:
   push:
   workflow_dispatch:
+    inputs:
+      project_path:
+        description: "Optional SGDK project directory (leave empty for auto-detection)"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -12,87 +17,104 @@ jobs:
   build:
     name: Build Sega Genesis ROM
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Find Milestone 23 ZIP
+      - name: Find SGDK project
         shell: bash
         run: |
-          echo "Searching repository for project ZIP..."
-          ZIP_PATH=$(find . -type f -iname 'BLUEPRINT_PROTO_Milestone23*.zip' -print -quit)
+          echo "Searching for SGDK projects..."
 
-          if [ -z "$ZIP_PATH" ]; then
-            echo "::error::Milestone 23 ZIP was not found!"
-            echo "Files in repository:"
-            find . -maxdepth 4 -type f
-            exit 1
+          PROJECT_DIR="${{ inputs.project_path }}"
+
+          if [ -n "$PROJECT_DIR" ]; then
+            if [ ! -d "$PROJECT_DIR" ]; then
+              echo "::error::Specified project directory does not exist!"
+              exit 1
+            fi
+          else
+            PROJECT_DIR=""
+
+            while IFS= read -r -d '' RES_FILE; do
+              DIR=$(dirname "$RES_FILE")
+              ROOT=$(dirname "$DIR")
+
+              if [ -f "$ROOT/Makefile" ] || \
+                 [ -f "$ROOT/makefile" ] || \
+                 [ -f "$ROOT/project.xml" ]; then
+                PROJECT_DIR="$ROOT"
+                break
+              fi
+            done < <(find . -type f -path '*/res/resources.res' -print0)
+
+            if [ -z "$PROJECT_DIR" ]; then
+              echo "::error::No SGDK project found!"
+              echo "Looking for res/resources.res and project files."
+              exit 1
+            fi
           fi
 
-          echo "Found: $ZIP_PATH"
-          echo "ZIP_PATH=$ZIP_PATH" >> "$GITHUB_ENV"
-
-      - name: Extract project
-        shell: bash
-        run: |
-          mkdir -p source
-          unzip -q "$ZIP_PATH" -d source
-
-          echo "Extracted project files:"
-          find source -maxdepth 4 -type f | head -100
-
-      - name: Locate SGDK project
-        shell: bash
-        run: |
-          PROJECT_DIR=$(find source -type d -name blueprint_work -print -quit)
-
-          if [ -z "$PROJECT_DIR" ]; then
-            echo "::error::Could not find blueprint_work directory!"
-            find source -maxdepth 5 -type d
-            exit 1
-          fi
+          PROJECT_DIR=$(realpath "$PROJECT_DIR")
 
           if [ ! -f "$PROJECT_DIR/res/resources.res" ]; then
-            echo "::error::SGDK resources file is missing!"
+            echo "::error::Missing res/resources.res!"
             exit 1
           fi
 
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Project directory: $PROJECT_DIR"
 
-      - name: Prepare permissions
+          echo "Found SGDK project:"
+          echo "$PROJECT_DIR"
+
+      - name: Prepare project
+        shell: bash
         run: |
-          chmod -R a+rwX "$PROJECT_DIR"
+          chmod -R u+rwX "$PROJECT_DIR"
 
-      - name: Build with SGDK
+          mkdir -p "$PROJECT_DIR/out"
+
+      - name: Build with SGDK 2.11
         shell: bash
         run: |
           docker pull registry.gitlab.com/doragasu/docker-sgdk:v2.11-mw
 
           docker run --rm \
             --user 0:0 \
-            -v "$GITHUB_WORKSPACE/$PROJECT_DIR:/m68k" \
+            -v "$PROJECT_DIR:/m68k" \
             -w /m68k \
             registry.gitlab.com/doragasu/docker-sgdk:v2.11-mw
 
-      - name: Check ROM output
+      - name: Locate generated ROM
         shell: bash
         run: |
-          if [ ! -f "$PROJECT_DIR/out/rom.bin" ]; then
-            echo "::error::ROM was not generated!"
-            echo "Build output:"
-            find "$PROJECT_DIR" -maxdepth 3 -type f
+          ROM=$(find "$PROJECT_DIR" \
+            -type f \
+            -iname "*.bin" \
+            -not -path "*/.git/*" \
+            -print -quit)
+
+          if [ -z "$ROM" ]; then
+            echo "::error::No ROM (.bin) was generated!"
+            echo "Project files:"
+            find "$PROJECT_DIR" -maxdepth 4 -type f
             exit 1
           fi
 
-          ls -lh "$PROJECT_DIR/out/rom.bin"
+          mkdir -p "$GITHUB_WORKSPACE/rom_output"
+
+          cp "$ROM" "$GITHUB_WORKSPACE/rom_output/game.bin"
+
+          echo "ROM_PATH=$GITHUB_WORKSPACE/rom_output/game.bin" >> "$GITHUB_ENV"
+
+          ls -lh "$ROM"
 
       - name: Upload Genesis ROM
         uses: actions/upload-artifact@v4
         with:
-          name: BLUEPRINT-PROTO-Milestone23-ROM
-          path: ${{ env.PROJECT_DIR }}/out/rom.bin
+          name: SGDK-Genesis-ROM
+          path: rom_output/game.bin
           if-no-files-found: error
           retention-days: 14
