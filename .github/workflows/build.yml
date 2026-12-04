@@ -1,5 +1,4 @@
-
-name: Build BLUEPRINT Genesis ROM
+name: BLUEPRINT PROTO - Milestone 23 Genesis Build
 
 on:
   push:
@@ -13,27 +12,34 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout
+      - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Extract Milestone 27
+      - name: Install unzip
+        run: sudo apt-get update && sudo apt-get install -y unzip
+
+      - name: Extract Milestone 23 source
         run: |
-          unzip -q BLUEPRINT_PROTO_Milestone27_Animation_Completion.zip -d source
+          test -f BLUEPRINT_PROTO_Milestone23.zip
+          mkdir -p source
+          unzip -q BLUEPRINT_PROTO_Milestone23.zip -d source
 
-      - name: Fix permissions
-        working-directory: source/BLUEPRINT_PROTO_Milestone23_Source/blueprint_work
-        run: chmod -R a+rwX .
+      - name: Prepare source permissions
+        run: |
+          chmod -R a+rwX source/BLUEPRINT_PROTO_Milestone23_Source/blueprint_work
 
-      - name: Compile Genesis ROM
+      - name: Build Genesis ROM with SGDK
         working-directory: source/BLUEPRINT_PROTO_Milestone23_Source/blueprint_work
         run: |
           docker run --rm \
+            --user 0:0 \
             -v "$PWD:/m68k" \
+            -w /m68k \
             registry.gitlab.com/doragasu/docker-sgdk:v2.11-mw
 
-      - name: Upload Genesis ROM
+      - name: Upload ROM artifact
         uses: actions/upload-artifact@v4
         with:
-          name: BLUEPRINT-Genesis-ROM
+          name: BLUEPRINT-PROTO-Milestone23-ROM
           path: source/BLUEPRINT_PROTO_Milestone23_Source/blueprint_work/out/rom.bin
           if-no-files-found: error
