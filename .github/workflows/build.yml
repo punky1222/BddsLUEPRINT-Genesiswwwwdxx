@@ -1,120 +1,166 @@
 
-name: Universal SGDK ROM Builder
+name: BLUEPRINT PROTO - Universal Genesis Builder
 
 on:
   push:
   workflow_dispatch:
-    inputs:
-      project_path:
-        description: "Optional SGDK project directory (leave empty for auto-detection)"
-        required: false
-        type: string
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Build Sega Genesis ROM
+    name: Find and Build SGDK Genesis Projects
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Find SGDK project
+      - name: Find and extract SGDK projects
+        id: discover
         shell: bash
         run: |
-          echo "Searching for SGDK projects..."
+          set -euo pipefail
 
-          PROJECT_DIR="${{ inputs.project_path }}"
+          mkdir -p _sgdk_archives _sgdk_artifacts
 
-          if [ -n "$PROJECT_DIR" ]; then
-            if [ ! -d "$PROJECT_DIR" ]; then
-              echo "::error::Specified project directory does not exist!"
+          echo "Searching repository for ZIP archives..."
+
+          mapfile -d '' ZIP_FILES < <(
+            find . \
+              -type d \( -name .git -o -name _sgdk_archives -o -name _sgdk_artifacts \) -prune -o \
+              -type f -iname '*.zip' -print0
+          )
+
+          ZIP_INDEX=0
+
+          for ZIP in "${ZIP_FILES[@]}"; do
+            ZIP_INDEX=$((ZIP_INDEX + 1))
+            DEST="_sgdk_archives/archive_$ZIP_INDEX"
+
+            mkdir -p "$DEST"
+
+            echo "Extracting: $ZIP"
+            unzip -oq "$ZIP" -d "$DEST"
+          done
+
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          root = Path.cwd().resolve()
+          projects = []
+
+          for current, dirs, files in os.walk(root):
+              dirs[:] = [
+                  d for d in dirs
+                  if d not in {".git", "_sgdk_artifacts"}
+              ]
+
+              here = Path(current)
+
+              if (here / "res" / "resources.res").is_file():
+                  has_build = any(
+                      (here / name).is_file()
+                      for name in ("Makefile", "makefile", "makefile.gen")
+                  )
+
+                  has_source = any(here.glob("*.c"))
+
+                  if (here / "src").is_dir():
+                      has_source |= any((here / "src").rglob("*.c"))
+
+                  if has_build or has_source:
+                      projects.append(here.resolve())
+
+          projects = sorted(set(projects))
+
+          if not projects:
+              raise SystemExit(
+                  "::error::No SGDK projects found!"
+              )
+
+          with open("_sgdk_project_list.txt", "w") as f:
+              for project in projects:
+                  print("FOUND:", project)
+                  f.write(str(project) + "\n")
+
+          print("Total projects:", len(projects))
+          PY
+
+      - name: Build every discovered SGDK project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          IMAGE="registry.gitlab.com/doragasu/docker-sgdk:v2.11-mw"
+
+          docker pull "$IMAGE"
+
+          INDEX=0
+
+          while IFS= read -r PROJECT_DIR; do
+            [ -n "$PROJECT_DIR" ] || continue
+
+            INDEX=$((INDEX + 1))
+
+            echo "Building: $PROJECT_DIR"
+
+            if [ -d "$PROJECT_DIR/out" ]; then
+              find "$PROJECT_DIR/out" \
+                -maxdepth 1 -type f \
+                -iname '*.bin' -delete
+            fi
+
+            mkdir -p "$PROJECT_DIR/out"
+
+            chmod -R u+rwX "$PROJECT_DIR"
+
+            docker run --rm \
+              --user 0:0 \
+              -v "$PROJECT_DIR:/m68k" \
+              -w /m68k \
+              "$IMAGE"
+
+            ROM=""
+
+            if [ -f "$PROJECT_DIR/out/rom.bin" ]; then
+              ROM="$PROJECT_DIR/out/rom.bin"
+            else
+              ROM=$(find "$PROJECT_DIR/out" \
+                -maxdepth 1 -type f \
+                -iname '*.bin' -print -quit || true)
+            fi
+
+            if [ -z "$ROM" ]; then
+              echo "::error::No ROM generated for $PROJECT_DIR"
               exit 1
             fi
-          else
-            PROJECT_DIR=""
 
-            while IFS= read -r -d '' RES_FILE; do
-              DIR=$(dirname "$RES_FILE")
-              ROOT=$(dirname "$DIR")
+            PROJECT_NAME=$(basename "$PROJECT_DIR")
 
-              if [ -f "$ROOT/Makefile" ] || \
-                 [ -f "$ROOT/makefile" ] || \
-                 [ -f "$ROOT/project.xml" ]; then
-                PROJECT_DIR="$ROOT"
-                break
-              fi
-            done < <(find . -type f -path '*/res/resources.res' -print0)
+            SAFE_NAME=$(echo "$PROJECT_NAME" |
+              tr -cs 'A-Za-z0-9._-' '_')
 
-            if [ -z "$PROJECT_DIR" ]; then
-              echo "::error::No SGDK project found!"
-              echo "Looking for res/resources.res and project files."
-              exit 1
-            fi
-          fi
+            cp "$ROM" \
+              "_sgdk_artifacts/${INDEX}_${SAFE_NAME}.bin"
 
-          PROJECT_DIR=$(realpath "$PROJECT_DIR")
+            ls -lh "$ROM"
 
-          if [ ! -f "$PROJECT_DIR/res/resources.res" ]; then
-            echo "::error::Missing res/resources.res!"
+          done < _sgdk_project_list.txt
+
+          if ! find _sgdk_artifacts \
+            -type f -name '*.bin' | grep -q .; then
+            echo "::error::No Genesis ROMs generated!"
             exit 1
           fi
 
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-
-          echo "Found SGDK project:"
-          echo "$PROJECT_DIR"
-
-      - name: Prepare project
-        shell: bash
-        run: |
-          chmod -R u+rwX "$PROJECT_DIR"
-
-          mkdir -p "$PROJECT_DIR/out"
-
-      - name: Build with SGDK 2.11
-        shell: bash
-        run: |
-          docker pull registry.gitlab.com/doragasu/docker-sgdk:v2.11-mw
-
-          docker run --rm \
-            --user 0:0 \
-            -v "$PROJECT_DIR:/m68k" \
-            -w /m68k \
-            registry.gitlab.com/doragasu/docker-sgdk:v2.11-mw
-
-      - name: Locate generated ROM
-        shell: bash
-        run: |
-          ROM=$(find "$PROJECT_DIR" \
-            -type f \
-            -iname "*.bin" \
-            -not -path "*/.git/*" \
-            -print -quit)
-
-          if [ -z "$ROM" ]; then
-            echo "::error::No ROM (.bin) was generated!"
-            echo "Project files:"
-            find "$PROJECT_DIR" -maxdepth 4 -type f
-            exit 1
-          fi
-
-          mkdir -p "$GITHUB_WORKSPACE/rom_output"
-
-          cp "$ROM" "$GITHUB_WORKSPACE/rom_output/game.bin"
-
-          echo "ROM_PATH=$GITHUB_WORKSPACE/rom_output/game.bin" >> "$GITHUB_ENV"
-
-          ls -lh "$ROM"
-
-      - name: Upload Genesis ROM
+      - name: Upload all Genesis ROMs
         uses: actions/upload-artifact@v4
         with:
-          name: SGDK-Genesis-ROM
-          path: rom_output/game.bin
+          name: BLUEPRINT-PROTO-Genesis-ROMs
+          path: _sgdk_artifacts/*.bin
           if-no-files-found: error
           retention-days: 14
