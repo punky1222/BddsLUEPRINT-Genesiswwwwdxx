@@ -1,166 +1,188 @@
-
-name: BLUEPRINT PROTO - Universal Genesis Builder
+# Builds a Sega Genesis / Mega Drive ROM from ANY SGDK project and publishes it.
+#
+#  * Put your SGDK project in the repo (project at the root, in a sub folder, or just upload the
+#    project .zip - it is unpacked automatically).
+#  * Push / open a PR / press "Run workflow". The ROM appears under the run's "Artifacts".
+#  * Push a tag like v1.0 and the ROM is attached to a GitHub Release.
+#
+# Compiler: the community Docker image ghcr.io/rhargreaves/docker-sgdk (native Linux m68k gcc, one tag per
+# SGDK version). If the exact SGDK tag does not exist, the newer fallbacks below are tried in order.
+name: Build Genesis ROM
 
 on:
   push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
   workflow_dispatch:
+    inputs:
+      sgdk_version:
+        description: 'SGDK image tag (e.g. v2.11, v2.10, v2.00). Empty = detect from the project'
+        required: false
+        default: ''
+      project_dir:
+        description: 'Folder containing the SGDK project (empty = auto-detect)'
+        required: false
+        default: ''
+      extra_make_args:
+        description: 'Extra arguments for make (e.g. release or clean release)'
+        required: false
+        default: ''
+      docker_image:
+        description: 'Override the whole Docker image (e.g. ghcr.io/you/your-sgdk:2.11)'
+        required: false
+        default: ''
 
 permissions:
-  contents: read
+  contents: write   # only used to attach the ROM to a Release on tags
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
-    name: Find and Build SGDK Genesis Projects
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-
+    timeout-minutes: 30
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Find and extract SGDK projects
-        id: discover
+      # ---------------------------------------------------------------- find the project
+      - name: Locate SGDK project
+        id: locate
         shell: bash
         run: |
           set -euo pipefail
+          dir="${{ github.event.inputs.project_dir }}"
+          is_project() { [ -d "$1/src" ] && ls "$1"/src/*.c >/dev/null 2>&1; }
 
-          mkdir -p _sgdk_archives _sgdk_artifacts
-
-          echo "Searching repository for ZIP archives..."
-
-          mapfile -d '' ZIP_FILES < <(
-            find . \
-              -type d \( -name .git -o -name _sgdk_archives -o -name _sgdk_artifacts \) -prune -o \
-              -type f -iname '*.zip' -print0
-          )
-
-          ZIP_INDEX=0
-
-          for ZIP in "${ZIP_FILES[@]}"; do
-            ZIP_INDEX=$((ZIP_INDEX + 1))
-            DEST="_sgdk_archives/archive_$ZIP_INDEX"
-
-            mkdir -p "$DEST"
-
-            echo "Extracting: $ZIP"
-            unzip -oq "$ZIP" -d "$DEST"
-          done
-
-          python3 - <<'PY'
-          import os
-          from pathlib import Path
-
-          root = Path.cwd().resolve()
-          projects = []
-
-          for current, dirs, files in os.walk(root):
-              dirs[:] = [
-                  d for d in dirs
-                  if d not in {".git", "_sgdk_artifacts"}
-              ]
-
-              here = Path(current)
-
-              if (here / "res" / "resources.res").is_file():
-                  has_build = any(
-                      (here / name).is_file()
-                      for name in ("Makefile", "makefile", "makefile.gen")
-                  )
-
-                  has_source = any(here.glob("*.c"))
-
-                  if (here / "src").is_dir():
-                      has_source |= any((here / "src").rglob("*.c"))
-
-                  if has_build or has_source:
-                      projects.append(here.resolve())
-
-          projects = sorted(set(projects))
-
-          if not projects:
-              raise SystemExit(
-                  "::error::No SGDK projects found!"
-              )
-
-          with open("_sgdk_project_list.txt", "w") as f:
-              for project in projects:
-                  print("FOUND:", project)
-                  f.write(str(project) + "\n")
-
-          print("Total projects:", len(projects))
-          PY
-
-      - name: Build every discovered SGDK project
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          IMAGE="registry.gitlab.com/doragasu/docker-sgdk:v2.11-mw"
-
-          docker pull "$IMAGE"
-
-          INDEX=0
-
-          while IFS= read -r PROJECT_DIR; do
-            [ -n "$PROJECT_DIR" ] || continue
-
-            INDEX=$((INDEX + 1))
-
-            echo "Building: $PROJECT_DIR"
-
-            if [ -d "$PROJECT_DIR/out" ]; then
-              find "$PROJECT_DIR/out" \
-                -maxdepth 1 -type f \
-                -iname '*.bin' -delete
+          if [ -n "$dir" ] && is_project "$dir"; then project="$dir"
+          elif is_project "."; then project="."
+          else
+            # no project folder yet: unpack the first project zip in the repo
+            zip=$(find . -maxdepth 2 -iname '*.zip' -not -path './.git/*' | head -n1 || true)
+            if [ -n "$zip" ]; then
+              echo "Unpacking $zip"
+              mkdir -p _project && unzip -q -o "$zip" -d _project
             fi
-
-            mkdir -p "$PROJECT_DIR/out"
-
-            chmod -R u+rwX "$PROJECT_DIR"
-
-            docker run --rm \
-              --user 0:0 \
-              -v "$PROJECT_DIR:/m68k" \
-              -w /m68k \
-              "$IMAGE"
-
-            ROM=""
-
-            if [ -f "$PROJECT_DIR/out/rom.bin" ]; then
-              ROM="$PROJECT_DIR/out/rom.bin"
-            else
-              ROM=$(find "$PROJECT_DIR/out" \
-                -maxdepth 1 -type f \
-                -iname '*.bin' -print -quit || true)
-            fi
-
-            if [ -z "$ROM" ]; then
-              echo "::error::No ROM generated for $PROJECT_DIR"
-              exit 1
-            fi
-
-            PROJECT_NAME=$(basename "$PROJECT_DIR")
-
-            SAFE_NAME=$(echo "$PROJECT_NAME" |
-              tr -cs 'A-Za-z0-9._-' '_')
-
-            cp "$ROM" \
-              "_sgdk_artifacts/${INDEX}_${SAFE_NAME}.bin"
-
-            ls -lh "$ROM"
-
-          done < _sgdk_project_list.txt
-
-          if ! find _sgdk_artifacts \
-            -type f -name '*.bin' | grep -q .; then
-            echo "::error::No Genesis ROMs generated!"
-            exit 1
+            project=$(find . -maxdepth 4 -type d -name src -not -path './.git/*' \
+                      -exec sh -c 'ls "$1"/*.c >/dev/null 2>&1 && dirname "$1"' _ {} \; | head -n1 || true)
           fi
+          [ -n "${project:-}" ] || { echo "::error::No SGDK project found (need a folder with src/*.c, or a .zip of one)"; exit 1; }
 
-      - name: Upload all Genesis ROMs
+          # SGDK version: input > project Makefile comment > default
+          want="${{ github.event.inputs.sgdk_version }}"
+          if [ -z "$want" ]; then
+            want=$(grep -ihoE 'sgdk[ _-]*v?[0-9]+\.[0-9]+' "$project"/Makefile "$project"/makefile* "$project"/*.md 2>/dev/null \
+                   | grep -oE '[0-9]+\.[0-9]+' | head -n1 || true)
+            want="v${want:-2.11}"
+          fi
+          case "$want" in v*) ;; *) want="v$want";; esac
+          echo "project=$project" >> "$GITHUB_OUTPUT"
+          echo "sgdk=$want"       >> "$GITHUB_OUTPUT"
+          echo "Project: $project   SGDK: $want"
+
+      # ---------------------------------------------------------------- optional: host test of the title intro
+      - name: Host-side title intro test (optional)
+        if: hashFiles('**/tools/host_test/test_main.c') != ''
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${{ steps.locate.outputs.project }}"
+          mkdir -p /tmp/frames
+          gcc -O1 -w -Itools/host_test/stub -Isrc -o /tmp/title_test \
+              tools/host_test/test_main.c tools/host_test/stub/stub.c \
+              src/title_screen_anim.c src/mania_intro.c src/mania_title_data.c
+          /tmp/title_test /tmp/frames 760 760 | tee /tmp/title_test.log
+
+      # ---------------------------------------------------------------- pick the compiler image
+      - name: Pull SGDK compiler image
+        id: image
+        shell: bash
+        run: |
+          set -uo pipefail
+          override="${{ github.event.inputs.docker_image }}"
+          if [ -n "$override" ]; then
+            docker pull "$override" && echo "image=$override" >> "$GITHUB_OUTPUT" && exit 0
+            echo "::error::Could not pull $override"; exit 1
+          fi
+          want="${{ steps.locate.outputs.sgdk }}"
+          for tag in "$want" v2.11 v2.10 v2.00 v1.90; do
+            img="ghcr.io/rhargreaves/docker-sgdk:$tag"
+            if docker pull "$img" >/dev/null 2>&1; then
+              echo "Using $img"
+              [ "$tag" = "$want" ] || echo "::warning::SGDK $want image not available, built with $tag instead"
+              echo "image=$img" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+          done
+          echo "::error::No SGDK compiler image could be pulled. Run again with the 'docker_image' input."; exit 1
+
+      # ---------------------------------------------------------------- build
+      - name: Build ROM
+        id: build
+        shell: bash
+        run: |
+          set -o pipefail
+          proj="${{ steps.locate.outputs.project }}"
+          docker run --rm -v "$PWD/$proj":/m68k -t "${{ steps.image.outputs.image }}" \
+              ${{ github.event.inputs.extra_make_args }} 2>&1 | tee build.log
+          status=${PIPESTATUS[0]}
+          sudo chown -R "$(id -u):$(id -g)" "$proj" 2>/dev/null || true
+          exit $status
+
+      # ---------------------------------------------------------------- check + package
+      - name: Verify and collect ROM
+        id: rom
+        shell: bash
+        run: |
+          set -euo pipefail
+          proj="${{ steps.locate.outputs.project }}"
+          rom="$proj/out/rom.bin"
+          [ -f "$rom" ] || { echo "::error::Build finished but $rom was not produced"; exit 1; }
+          name="$(basename "$(git rev-parse --show-toplevel)")-${GITHUB_SHA::7}"
+          mkdir -p dist
+          cp "$rom" "dist/$name.bin"
+          [ -f "$proj/out/symbol.txt" ] && cp "$proj/out/symbol.txt" "dist/$name.symbols.txt" || true
+          python3 - "dist/$name.bin" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import sys
+          d = open(sys.argv[1], 'rb').read()
+          hdr = d[0x100:0x110].decode('ascii', 'replace')
+          ok = hdr.startswith('SEGA')
+          print('### Genesis ROM built')
+          print(f'* file: `{sys.argv[1].split("/")[-1]}`')
+          print(f'* size: {len(d):,} bytes ({len(d)/1024:.0f} KB)')
+          print(f'* header: `{hdr.strip()}` {"OK" if ok else "(unexpected - check the header)"}')
+          if not ok: sys.exit('ROM header does not start with SEGA')
+          PY
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          grep -ciE 'warning:' build.log | xargs -I{} echo "* compiler warnings: {}" >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Upload ROM
         uses: actions/upload-artifact@v4
         with:
-          name: BLUEPRINT-PROTO-Genesis-ROMs
-          path: _sgdk_artifacts/*.bin
+          name: genesis-rom-${{ steps.rom.outputs.name }}
+          path: dist/
           if-no-files-found: error
-          retention-days: 14
+
+      - name: Upload build log (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: |
+            build.log
+            /tmp/title_test.log
+          if-no-files-found: ignore
+
+      - name: Show first errors in the run summary
+        if: failure()
+        shell: bash
+        run: |
+          { echo '### Build failed - first errors'; echo '```'; grep -E 'error|Error|undefined reference|No rule' build.log | head -n 30; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Attach ROM to Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
