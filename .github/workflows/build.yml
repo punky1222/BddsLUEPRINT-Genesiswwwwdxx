@@ -1,29 +1,3 @@
-# ============================================================================
-#  Build Genesis / Mega Drive ROM(s) from ANY SGDK project
-# ============================================================================
-#  Put this file at  .github/workflows/build.yml
-#
-#  What it does
-#   * AUTO-DETECTS SGDK projects in your repo (a folder with src/*.c that
-#     includes <genesis.h>) - at the repo root or in sub folders. Several
-#     projects in one repo are built in parallel (one ROM each).
-#   * If the repo contains no project folder but contains a project .zip
-#     (like Blueprint_Proto_with_MAINHEY_SFX.zip), the zip is unpacked and built.
-#   * Picks the SGDK version for you: input > .sgdk-version file > "SGDK x.yy"
-#     mentioned in README/Makefile > newest. When the version was only guessed,
-#     older SGDK versions are tried automatically if the build fails.
-#   * Several Docker registries are tried, so one broken image does not stop you.
-#   * Pre-flight check warns about missing .incbin / .res asset files.
-#   * Validates the ROM (SEGA header, size, checksum) and writes a summary
-#     with size, SHA-256, title, region and compiler warnings.
-#   * Uploads ROM + symbols + full build log as artifacts.
-#   * Tag  v*  (or "publish_release" on a manual run) -> GitHub Release with ROMs.
-#
-#  Optional project files
-#   .sgdk-version            one line, e.g.  v2.11   (pins the SGDK version)
-#   .sgdk-ci/pre-build.sh    runs on the runner before compiling (e.g. python
-#                            tools that generate sprites/music). Gets $PROJECT.
-# ============================================================================
 name: Build Genesis ROM (SGDK)
 
 on:
