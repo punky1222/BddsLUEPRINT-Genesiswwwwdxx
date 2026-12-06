@@ -1,191 +1,69 @@
-# Builds a Sega Genesis / Mega Drive ROM from ANY SGDK project and publishes it.
+# ============================================================================
+#  Build Genesis / Mega Drive ROM(s) from ANY SGDK project
+# ============================================================================
+#  Put this file at  .github/workflows/build.yml
 #
-#  * Put your SGDK project in the repo (project at the root, in a sub folder, or just upload the
-#    project .zip - it is unpacked automatically).
-#  * Push / open a PR / press "Run workflow". The ROM appears under the run's "Artifacts".
-#  * Push a tag like v1.0 and the ROM is attached to a GitHub Release.
+#  What it does
+#   * AUTO-DETECTS SGDK projects in your repo (a folder with src/*.c that
+#     includes <genesis.h>) - at the repo root or in sub folders. Several
+#     projects in one repo are built in parallel (one ROM each).
+#   * If the repo contains no project folder but contains a project .zip
+#     (like Blueprint_Proto_with_MAINHEY_SFX.zip), the zip is unpacked and built.
+#   * Picks the SGDK version for you: input > .sgdk-version file > "SGDK x.yy"
+#     mentioned in README/Makefile > newest. When the version was only guessed,
+#     older SGDK versions are tried automatically if the build fails.
+#   * Several Docker registries are tried, so one broken image does not stop you.
+#   * Pre-flight check warns about missing .incbin / .res asset files.
+#   * Validates the ROM (SEGA header, size, checksum) and writes a summary
+#     with size, SHA-256, title, region and compiler warnings.
+#   * Uploads ROM + symbols + full build log as artifacts.
+#   * Tag  v*  (or "publish_release" on a manual run) -> GitHub Release with ROMs.
 #
-# Compiler: the community Docker image ghcr.io/rhargreaves/docker-sgdk (native Linux m68k gcc, one tag per
-# SGDK version). If the exact SGDK tag does not exist, the newer fallbacks below are tried in order.
-name: Build Genesis ROM
+#  Optional project files
+#   .sgdk-version            one line, e.g.  v2.11   (pins the SGDK version)
+#   .sgdk-ci/pre-build.sh    runs on the runner before compiling (e.g. python
+#                            tools that generate sprites/music). Gets $PROJECT.
+# ============================================================================
+name: Build Genesis ROM (SGDK)
 
 on:
   push:
     branches: [main, master]
     tags: ['v*']
+    paths-ignore: ['**.md', 'docs/**']
   pull_request:
   workflow_dispatch:
     inputs:
-      sgdk_version:
-        description: 'SGDK image tag (e.g. v2.11, v2.10, v2.00). Empty = detect from the project'
-        required: false
-        default: ''
       project_dir:
-        description: 'Folder containing the SGDK project (empty = auto-detect)'
+        description: 'Only build this folder (empty = auto-detect every SGDK project)'
         required: false
         default: ''
-      extra_make_args:
-        description: 'Extra arguments for make (e.g. release or clean release)'
+      sgdk_version:
+        description: 'Force an SGDK version, e.g. v2.11 / v2.10 / v2.00 / v1.80 (empty = auto)'
         required: false
         default: ''
+      make_args:
+        description: 'make target(s): release (default), debug, "clean release", asm'
+        required: false
+        default: 'release'
       docker_image:
-        description: 'Override the whole Docker image (e.g. ghcr.io/you/your-sgdk:2.11)'
+        description: 'Use exactly this compiler image (skips the built-in list)'
         required: false
         default: ''
+      publish_release:
+        description: 'Also publish the ROM(s) as a GitHub pre-release'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
-  contents: write   # only used to attach the ROM to a Release on tags
+  contents: read
 
 concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
+  group: sgdk-build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-
-      # ---------------------------------------------------------------- find the project
-      - name: Locate SGDK project
-        id: locate
-        shell: bash
-        run: |
-          set -euo pipefail
-          dir="${{ github.event.inputs.project_dir }}"
-          is_project() { [ -d "$1/src" ] && ls "$1"/src/*.c >/dev/null 2>&1; }
-
-          if [ -n "$dir" ] && is_project "$dir"; then project="$dir"
-          elif is_project "."; then project="."
-          else
-            # no project folder yet: unpack the first project zip in the repo
-            zip=$(find . -maxdepth 2 -iname '*.zip' -not -path './.git/*' | head -n1 || true)
-            if [ -n "$zip" ]; then
-              echo "Unpacking $zip"
-              mkdir -p _project && unzip -q -o "$zip" -d _project
-            fi
-            project=$(find . -maxdepth 4 -type d -name src -not -path './.git/*' \
-                      -exec sh -c 'ls "$1"/*.c >/dev/null 2>&1 && dirname "$1"' _ {} \; | head -n1 || true)
-          fi
-          [ -n "${project:-}" ] || { echo "::error::No SGDK project found (need a folder with src/*.c, or a .zip of one)"; exit 1; }
-
-          # SGDK version: input > project Makefile comment > default
-          want="${{ github.event.inputs.sgdk_version }}"
-          if [ -z "$want" ]; then
-            want=$(grep -ihoE 'sgdk[ _-]*v?[0-9]+\.[0-9]+' "$project"/Makefile "$project"/makefile* "$project"/*.md 2>/dev/null \
-                   | grep -oE '[0-9]+\.[0-9]+' | head -n1 || true)
-            want="v${want:-2.11}"
-          fi
-          case "$want" in v*) ;; *) want="v$want";; esac
-          echo "project=$project" >> "$GITHUB_OUTPUT"
-          echo "sgdk=$want"       >> "$GITHUB_OUTPUT"
-          echo "Project: $project   SGDK: $want"
-
-      # ---------------------------------------------------------------- optional: host test of the title intro
-      - name: Host-side title intro test (optional)
-        if: hashFiles('**/tools/host_test/test_main.c') != ''
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "${{ steps.locate.outputs.project }}"
-          mkdir -p /tmp/frames
-          gcc -O1 -w -Itools/host_test/stub -Isrc -o /tmp/title_test \
-              tools/host_test/test_main.c tools/host_test/stub/stub.c \
-              src/title_screen_anim.c src/mania_intro.c src/mania_title_data.c
-          /tmp/title_test /tmp/frames 760 760 | tee /tmp/title_test.log
-
-      # ---------------------------------------------------------------- pick the compiler image
-      - name: Pull SGDK compiler image
-        id: image
-        shell: bash
-        run: |
-          set -uo pipefail
-          override="${{ github.event.inputs.docker_image }}"
-          if [ -n "$override" ]; then
-            docker pull "$override" && echo "image=$override" >> "$GITHUB_OUTPUT" && exit 0
-            echo "::error::Could not pull $override"; exit 1
-          fi
-          want="${{ steps.locate.outputs.sgdk }}"
-          for tag in "$want" v2.11 v2.10 v2.00 v1.90; do
-            img="ghcr.io/rhargreaves/docker-sgdk:$tag"
-            if docker pull "$img" >/dev/null 2>&1; then
-              echo "Using $img"
-              [ "$tag" = "$want" ] || echo "::warning::SGDK $want image not available, built with $tag instead"
-              echo "image=$img" >> "$GITHUB_OUTPUT"; exit 0
-            fi
-          done
-          echo "::error::No SGDK compiler image could be pulled. Run again with the 'docker_image' input."; exit 1
-
-      # ---------------------------------------------------------------- build
-      - name: Build ROM
-        id: build
-        shell: bash
-        run: |
-          set -o pipefail
-          proj="${{ steps.locate.outputs.project }}"
-          # The compiler image runs as a different user than the runner: make the project writable for it.
-          chmod -R a+rwX "$proj"
-          mkdir -p "$proj/out" "$proj/src/boot" && chmod -R a+rwX "$proj/out" "$proj/src/boot"
-          docker run --rm -v "$PWD/$proj":/m68k -t "${{ steps.image.outputs.image }}" \
-              ${{ github.event.inputs.extra_make_args }} 2>&1 | tee build.log
-          status=${PIPESTATUS[0]}
-          sudo chown -R "$(id -u):$(id -g)" "$proj" 2>/dev/null || true
-          exit $status
-
-      # ---------------------------------------------------------------- check + package
-      - name: Verify and collect ROM
-        id: rom
-        shell: bash
-        run: |
-          set -euo pipefail
-          proj="${{ steps.locate.outputs.project }}"
-          rom="$proj/out/rom.bin"
-          [ -f "$rom" ] || { echo "::error::Build finished but $rom was not produced"; exit 1; }
-          name="$(basename "$(git rev-parse --show-toplevel)")-${GITHUB_SHA::7}"
-          mkdir -p dist
-          cp "$rom" "dist/$name.bin"
-          [ -f "$proj/out/symbol.txt" ] && cp "$proj/out/symbol.txt" "dist/$name.symbols.txt" || true
-          python3 - "dist/$name.bin" <<'PY' >> "$GITHUB_STEP_SUMMARY"
-          import sys
-          d = open(sys.argv[1], 'rb').read()
-          hdr = d[0x100:0x110].decode('ascii', 'replace')
-          ok = hdr.startswith('SEGA')
-          print('### Genesis ROM built')
-          print(f'* file: `{sys.argv[1].split("/")[-1]}`')
-          print(f'* size: {len(d):,} bytes ({len(d)/1024:.0f} KB)')
-          print(f'* header: `{hdr.strip()}` {"OK" if ok else "(unexpected - check the header)"}')
-          if not ok: sys.exit('ROM header does not start with SEGA')
-          PY
-          echo "name=$name" >> "$GITHUB_OUTPUT"
-          grep -ciE 'warning:' build.log | xargs -I{} echo "* compiler warnings: {}" >> "$GITHUB_STEP_SUMMARY" || true
-
-      - name: Upload ROM
-        uses: actions/upload-artifact@v4
-        with:
-          name: genesis-rom-${{ steps.rom.outputs.name }}
-          path: dist/
-          if-no-files-found: error
-
-      - name: Upload build log (always)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-log
-          path: |
-            build.log
-            /tmp/title_test.log
-          if-no-files-found: ignore
-
-      - name: Show first errors in the run summary
-        if: failure()
-        shell: bash
-        run: |
-          { echo '### Build failed - first errors'; echo '```'; grep -E 'error|Error|undefined reference|No rule' build.log | head -n 30; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
-
-      - name: Attach ROM to Release (tags only)
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/*
+env:
+  # newest -> oldest; used for auto-detection / fallback
+  SGDK_VERSIONS: 'v2.11 v2.10 v2.00 v1.90 v1.80 v1.70'
+  # las
