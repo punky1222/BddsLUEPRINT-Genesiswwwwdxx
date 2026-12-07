@@ -1,155 +1,116 @@
-name: Build Genesis ROM (SGDK 2.11)
+name: Build SGDK ROM
 
 on:
   push:
-    branches:
-      - main
-      - master
+    branches: [main, master]
+    tags: ['v*']
+    paths-ignore: ['**.md', '**.txt', 'LICENSE*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      project_dir:
+        description: 'Build only this folder (repo-relative). Blank = auto-detect all.'
+        required: false
+        type: string
+        default: ''
+      project_zip:
+        description: 'Build only the project(s) inside this ZIP (repo-relative). Blank = auto-detect.'
+        required: false
+        type: string
+        default: ''
+      build_type:
+        description: 'SGDK build target'
+        required: false
+        type: choice
+        options: [release, debug]
+        default: release
+      sgdk_image:
+        description: 'SGDK Docker image (e.g. hldtux/docker-sgdk:v2.11, ghcr.io/rhargreaves/docker-sgdk:v2.00)'
+        required: false
+        type: string
+        default: 'hldtux/docker-sgdk:v2.11'
+      make_args:
+        description: 'Extra make args placed before the build type, e.g. "clean"'
+        required: false
+        type: string
+        default: ''
+      create_release:
+        description: 'Also publish the zips as a GitHub pre-release (manual runs only)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: genesis-build-${{ github.ref }}
-  cancel-in-progress: true
+  group: sgdk-build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  DEFAULT_SGDK_IMAGE: hldtux/docker-sgdk:v2.11
 
 jobs:
-  build:
-    name: Build SGDK project from repository ZIP
+  discover:
+    name: Discover SGDK projects
     runs-on: ubuntu-latest
-    timeout-minutes: 40
-
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.find.outputs.matrix }}
+      count: ${{ steps.find.outputs.count }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Install unzip
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y unzip
-
-      - name: Find and extract project ZIP
-        id: project
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          mapfile -t zips < <(
-            find . -maxdepth 4 -type f -iname '*.zip' \
-              -not -path './.git/*' \
-              -not -path './_sgdk_project/*' \
-              | sort
-          )
-
-          if (( ${#zips[@]} != 1 )); then
-            echo "::error::Expected exactly one project ZIP in the repository; found ${#zips[@]}."
-            printf 'ZIP found: %s\n' "${zips[@]}"
-            exit 1
-          fi
-
-          mkdir -p _sgdk_project
-          unzip -q -o "${zips[0]}" -d _sgdk_project
-
-          mapfile -t roots < <(
-            find _sgdk_project -maxdepth 8 -type f -path '*/src/*.c' \
-              -printf '%h\n' | sed 's#/src$##' | sort -u
-          )
-
-          valid=()
-          for root in "${roots[@]}"; do
-            if [[ -f "$root/Makefile" || -f "$root/makefile" || -f "$root/makefile.gen" ]]; then
-              valid+=("$root")
-            fi
-          done
-
-          if (( ${#valid[@]} != 1 )); then
-            echo "::error::Expected exactly one SGDK project with src/*.c and a Makefile."
-            printf 'Project candidate: %s\n' "${valid[@]}"
-            exit 1
-          fi
-
-          project="$(realpath "${valid[0]}")"
-          echo "path=$project" >> "$GITHUB_OUTPUT"
-          echo "Using project: $project"
-
-      - name: Pull SGDK 2.11 toolchain
-        run: docker pull --platform linux/amd64 hldtux/docker-sgdk:v2.11
-
-      - name: Compile Genesis ROM
+      - name: Find projects (folders and ZIP archives)
+        id: find
         shell: bash
         env:
-          PROJECT_DIR: ${{ steps.project.outputs.path }}
+          IN_DIR: ${{ inputs.project_dir }}
+          IN_ZIP: ${{ inputs.project_zip }}
         run: |
-          set -euo pipefail
-          cd "$PROJECT_DIR"
-          chmod -R a+rwX .
-          docker run --rm \
-            --platform linux/amd64 \
-            -v "$PWD:/m68k" \
-            hldtux/docker-sgdk:v2.11 \
-            2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          python3 - <<'PY'
+          import json, os, re, sys, tempfile, zipfile
+          from pathlib import PurePosixPath
 
-      - name: Find and validate ROM
-        shell: bash
-        env:
-          PROJECT_DIR: ${{ steps.project.outputs.path }}
-        run: |
-          set -euo pipefail
+          IN_DIR = os.environ.get("IN_DIR", "").strip().strip("/")
+          IN_ZIP = os.environ.get("IN_ZIP", "").strip().lstrip("./")
+          REPO = os.environ.get("GITHUB_REPOSITORY", "repo").split("/")[-1]
 
-          rom=""
-          for candidate in \
-            "$PROJECT_DIR/out/rom.bin" \
-            "$PROJECT_DIR/out/release/rom.bin" \
-            "$PROJECT_DIR/out/debug/rom.bin"
-          do
-            if [[ -s "$candidate" ]]; then
-              rom="$candidate"
-              break
-            fi
-          done
+          SKIP = {".git", ".github", "out", "dist", "node_modules", "__MACOSX",
+                  "_sgdk_project", "backups", "backup"}
 
-          if [[ -z "$rom" ]]; then
-            echo "::error::Build finished but no ROM was found in the expected out/ locations."
-            exit 1
-          fi
+          def classify(read_dir):
+              """read_dir(rel) -> (subdirs, files) for rel path under the candidate."""
+              try:
+                  subdirs, files = read_dir("src")
+              except FileNotFoundError:
+                  return False
+              if not any(f.lower().endswith((".c", ".s", ".asm")) for f in files):
+                  return False
+              if not any(f.lower().endswith(".c") for f in files):
+                  return False
+              try:
+                  _, inc = read_dir("inc")
+                  if "genesis.h" in inc:
+                      return False
+              except FileNotFoundError:
+                  pass
+              signals = 0
+              try:
+                  _, rf = read_dir("res")
+                  signals += any(f.lower().endswith(".res") for f in rf)
+              except FileNotFoundError:
+                  pass
+              try:
+                  _, top = read_dir(".")
+                  top_l = {f.lower() for f in top}
+                  signals += bool(top_l & {"makefile.gen", "makefile"})
+                  signals += any(f.lower().endswith(".res") for f in top)
+              except FileNotFoundError:
+                  pass
+              signals += bool(read_dir.has_genesis_include())
+              return signals > 0
 
-          mkdir -p "$GITHUB_WORKSPACE/dist"
-          output="BLUEPRINT-PROTO-${GITHUB_SHA::7}.bin"
-          cp "$rom" "$GITHUB_WORKSPACE/dist/$output"
-          cp "$GITHUB_WORKSPACE/build.log" "$GITHUB_WORKSPACE/dist/build.log"
-
-          python3 - "$GITHUB_WORKSPACE/dist/$output" <<'PY'
-          import pathlib
-          import sys
-
-          rom = pathlib.Path(sys.argv[1])
-          data = rom.read_bytes()
-          if len(data) < 0x200:
-              raise SystemExit("ROM is too small to contain a Genesis header.")
-          if data[0x100:0x104] != b"SEGA":
-              raise SystemExit("Genesis header check failed: expected SEGA at offset 0x100.")
-          print(f"ROM validated: {rom.name} ({len(data):,} bytes)")
-          PY
-
-      - name: Upload ROM artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: blueprint-proto-genesis-rom
-          path: dist/
-          if-no-files-found: error
-          retention-days: 30
-
-      - name: Show build errors on failure
-        if: failure()
-        shell: bash
-        run: |
-          if [[ -f build.log ]]; then
-            {
-              echo '### Build log errors'
-              echo '```text'
-              grep -Ein 'error:|undefined reference|fatal error|No rule to make|cannot find' build.log | head -n 60 || true
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
+          def make_fs_reader(root):
+              def read_dir(rel):
