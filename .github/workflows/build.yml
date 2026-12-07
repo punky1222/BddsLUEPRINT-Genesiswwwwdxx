@@ -1,35 +1,15 @@
-name: Build Genesis ROM (SGDK auto-detect)
+name: Build Genesis ROM (SGDK 2.11)
 
 on:
   push:
-    branches: [main, master]
-    tags: ['v*']
+    branches:
+      - main
+      - master
   pull_request:
   workflow_dispatch:
-    inputs:
-      project_dir:
-        description: 'Optional folder containing the SGDK project (auto-detect if blank)'
-        required: false
-        type: string
-        default: ''
-      project_zip:
-        description: 'Optional project ZIP path in the repository (auto-select if exactly one ZIP exists)'
-        required: false
-        type: string
-        default: ''
-      sgdk_image:
-        description: 'SGDK Docker image (default: hldtux/docker-sgdk:v2.11)'
-        required: false
-        type: string
-        default: 'hldtux/docker-sgdk:v2.11'
-      make_args:
-        description: 'Optional make arguments, for example: clean release'
-        required: false
-        type: string
-        default: ''
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: genesis-build-${{ github.ref }}
@@ -37,178 +17,126 @@ concurrency:
 
 jobs:
   build:
-    name: Detect SGDK project and compile ROM
+    name: Build SGDK project from repository ZIP
     runs-on: ubuntu-latest
     timeout-minutes: 40
+
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Install archive tools
-        run: sudo apt-get update && sudo apt-get install -y unzip
+      - name: Install unzip
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y unzip
 
-      - name: Find or unpack SGDK project
+      - name: Find and extract project ZIP
         id: project
         shell: bash
-        env:
-          INPUT_PROJECT_DIR: ${{ inputs.project_dir }}
-          INPUT_PROJECT_ZIP: ${{ inputs.project_zip }}
         run: |
           set -euo pipefail
 
-          is_sgdk_project() {
-            local d="$1"
-            [[ -d "$d/src" ]] || return 1
-            compgen -G "$d/src/*.c" >/dev/null || return 1
-            [[ -f "$d/makefile.gen" || -f "$d/Makefile" || -f "$d/makefile" ]]
-          }
+          mapfile -t zips < <(
+            find . -maxdepth 4 -type f -iname '*.zip' \
+              -not -path './.git/*' \
+              -not -path './_sgdk_project/*' \
+              | sort
+          )
 
-          project=""
-
-          if [[ -n "$INPUT_PROJECT_DIR" ]]; then
-            if ! is_sgdk_project "$INPUT_PROJECT_DIR"; then
-              echo "::error::project_dir '$INPUT_PROJECT_DIR' is not an SGDK project (expected src/*.c and makefile.gen/Makefile)."
-              exit 1
-            fi
-            project="$INPUT_PROJECT_DIR"
-          fi
-
-          # Prefer a project already checked out in the repository.
-          if [[ -z "$project" ]] && is_sgdk_project "."; then
-            project="."
-          fi
-
-          # Otherwise unpack a user-provided project ZIP.
-          if [[ -z "$project" ]]; then
-            zip_path=""
-            if [[ -n "$INPUT_PROJECT_ZIP" ]]; then
-              [[ -f "$INPUT_PROJECT_ZIP" ]] || { echo "::error::ZIP not found: $INPUT_PROJECT_ZIP"; exit 1; }
-              zip_path="$INPUT_PROJECT_ZIP"
-            else
-              mapfile -t zips < <(find . -maxdepth 4 -type f -iname '*.zip' -not -path './.git/*' -not -path './_sgdk_project/*' | sort)
-              if (( ${#zips[@]} == 1 )); then
-                zip_path="${zips[0]}"
-              elif (( ${#zips[@]} > 1 )); then
-                printf '::error::Found multiple ZIP files. Set the workflow_dispatch input project_zip to the exact project archive.\n'
-                printf 'ZIP: %s\n' "${zips[@]}"
-                exit 1
-              fi
-            fi
-
-            if [[ -n "$zip_path" ]]; then
-              echo "Unpacking project archive: $zip_path"
-              mkdir -p _sgdk_project
-              unzip -q -o "$zip_path" -d _sgdk_project
-            fi
-
-            # Search for project roots, including the common ZIP layout where
-            # the project is inside one or more wrapper directories.
-            mapfile -t candidates < <(
-              find . -maxdepth 8 -type f -path '*/src/*.c' \
-                -not -path './.git/*' -not -path './_sgdk_project/out/*' \
-                -printf '%h\n' | sed 's#/src$##' | sort -u
-            )
-            valid=()
-            for candidate in "${candidates[@]}"; do
-              if is_sgdk_project "$candidate"; then valid+=("$candidate"); fi
-            done
-
-            if (( ${#valid[@]} == 1 )); then
-              project="${valid[0]}"
-            elif (( ${#valid[@]} > 1 )); then
-              printf '::error::Found more than one SGDK project. Set project_dir to the intended project folder.\n'
-              printf 'Project: %s\n' "${valid[@]}"
-              exit 1
-            fi
-          fi
-
-          [[ -n "$project" ]] || {
-            echo '::error::No SGDK project found. Put the project in the repository, or add one project ZIP.'
-            echo 'A project must contain src/*.c and makefile.gen or Makefile.'
+          if (( ${#zips[@]} != 1 )); then
+            echo "::error::Expected exactly one project ZIP in the repository; found ${#zips[@]}."
+            printf 'ZIP found: %s\n' "${zips[@]}"
             exit 1
-          }
+          fi
 
-          project="$(realpath "$project")"
+          mkdir -p _sgdk_project
+          unzip -q -o "${zips[0]}" -d _sgdk_project
+
+          mapfile -t roots < <(
+            find _sgdk_project -maxdepth 8 -type f -path '*/src/*.c' \
+              -printf '%h\n' | sed 's#/src$##' | sort -u
+          )
+
+          valid=()
+          for root in "${roots[@]}"; do
+            if [[ -f "$root/Makefile" || -f "$root/makefile" || -f "$root/makefile.gen" ]]; then
+              valid+=("$root")
+            fi
+          done
+
+          if (( ${#valid[@]} != 1 )); then
+            echo "::error::Expected exactly one SGDK project with src/*.c and a Makefile."
+            printf 'Project candidate: %s\n' "${valid[@]}"
+            exit 1
+          fi
+
+          project="$(realpath "${valid[0]}")"
           echo "path=$project" >> "$GITHUB_OUTPUT"
-          echo "### SGDK project detected" >> "$GITHUB_STEP_SUMMARY"
-          echo "Project directory: \`$project\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Using project: $project"
 
-      - name: Pull SGDK toolchain
-        env:
-          SGDK_IMAGE: ${{ inputs.sgdk_image || 'hldtux/docker-sgdk:v2.11' }}
-        run: docker pull "$SGDK_IMAGE"
+      - name: Pull SGDK 2.11 toolchain
+        run: docker pull --platform linux/amd64 hldtux/docker-sgdk:v2.11
 
-      - name: Build ROM
-        id: compile
+      - name: Compile Genesis ROM
         shell: bash
         env:
           PROJECT_DIR: ${{ steps.project.outputs.path }}
-          SGDK_IMAGE: ${{ inputs.sgdk_image || 'hldtux/docker-sgdk:v2.11' }}
-          MAKE_ARGS: ${{ inputs.make_args }}
         run: |
           set -euo pipefail
           cd "$PROJECT_DIR"
-          # The container uses an unprivileged m68k user; grant write access
-          # only to this checked-out project so it can create its out/ files.
           chmod -R a+rwX .
-          if [[ -n "$MAKE_ARGS" ]]; then
-            # Intentional word splitting: make arguments are entered in the UI
-            # as separate words, e.g. "clean release".
-            read -r -a args <<< "$MAKE_ARGS"
-            docker run --rm -v "$PWD:/m68k" -t "$SGDK_IMAGE" "${args[@]}" 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
-          else
-            docker run --rm -v "$PWD:/m68k" -t "$SGDK_IMAGE" 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
-          fi
+          docker run --rm \
+            --platform linux/amd64 \
+            -v "$PWD:/m68k" \
+            hldtux/docker-sgdk:v2.11 \
+            2>&1 | tee "$GITHUB_WORKSPACE/build.log"
 
       - name: Find and validate ROM
-        id: rom
         shell: bash
         env:
           PROJECT_DIR: ${{ steps.project.outputs.path }}
         run: |
           set -euo pipefail
-          candidates=(
-            "$PROJECT_DIR/out/rom.bin"
-            "$PROJECT_DIR/out/release/rom.bin"
-            "$PROJECT_DIR/out/debug/rom.bin"
-          )
+
           rom=""
-          for file in "${candidates[@]}"; do
-            if [[ -s "$file" ]]; then rom="$file"; break; fi
+          for candidate in \
+            "$PROJECT_DIR/out/rom.bin" \
+            "$PROJECT_DIR/out/release/rom.bin" \
+            "$PROJECT_DIR/out/debug/rom.bin"
+          do
+            if [[ -s "$candidate" ]]; then
+              rom="$candidate"
+              break
+            fi
           done
+
           if [[ -z "$rom" ]]; then
-            echo '::error::Build command finished but no ROM was found in out/rom.bin, out/release/rom.bin, or out/debug/rom.bin.'
-            echo 'Check the build log and the project Makefile.'
+            echo "::error::Build finished but no ROM was found in the expected out/ locations."
             exit 1
           fi
 
-          mkdir -p dist
-          short_sha="${GITHUB_SHA::7}"
-          repo="${GITHUB_REPOSITORY##*/}"
-          output="${repo}-${short_sha}.bin"
-          cp "$rom" "dist/$output"
-          cp "$GITHUB_WORKSPACE/build.log" dist/build.log
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          output="BLUEPRINT-PROTO-${GITHUB_SHA::7}.bin"
+          cp "$rom" "$GITHUB_WORKSPACE/dist/$output"
+          cp "$GITHUB_WORKSPACE/build.log" "$GITHUB_WORKSPACE/dist/build.log"
 
-          python3 - "dist/$output" <<'PY' >> "$GITHUB_STEP_SUMMARY"
-          import pathlib, sys
-          p = pathlib.Path(sys.argv[1])
-          data = p.read_bytes()
-          header = data[0x100:0x104]
-          print('### Genesis ROM ready')
-          print(f'- ROM: `{p.name}`')
-          print(f'- Size: {len(data):,} bytes ({len(data) / 1024:.1f} KiB)')
-          print(f'- SEGA header: `{"valid" if header == b"SEGA" else "not detected"}`')
+          python3 - "$GITHUB_WORKSPACE/dist/$output" <<'PY'
+          import pathlib
+          import sys
+
+          rom = pathlib.Path(sys.argv[1])
+          data = rom.read_bytes()
           if len(data) < 0x200:
-              raise SystemExit('ROM is too small to contain a normal Genesis header.')
-          if header != b'SEGA':
-              raise SystemExit('ROM header check failed: expected SEGA at offset 0x100.')
+              raise SystemExit("ROM is too small to contain a Genesis header.")
+          if data[0x100:0x104] != b"SEGA":
+              raise SystemExit("Genesis header check failed: expected SEGA at offset 0x100.")
+          print(f"ROM validated: {rom.name} ({len(data):,} bytes)")
           PY
-          echo "file=$output" >> "$GITHUB_OUTPUT"
 
       - name: Upload ROM artifact
         uses: actions/upload-artifact@v4
         with:
-          name: genesis-rom-${{ github.sha }}
+          name: blueprint-proto-genesis-rom
           path: dist/
           if-no-files-found: error
           retention-days: 30
@@ -219,15 +147,9 @@ jobs:
         run: |
           if [[ -f build.log ]]; then
             {
-              echo '### Build log errors (first 50 matches)'
+              echo '### Build log errors'
               echo '```text'
-              grep -Ein 'error:|undefined reference|fatal error|No rule to make|cannot find' build.log | head -n 50 || true
+              grep -Ein 'error:|undefined reference|fatal error|No rule to make|cannot find' build.log | head -n 60 || true
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
           fi
-
-      - name: Attach ROM to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') && success()
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/*.bin
