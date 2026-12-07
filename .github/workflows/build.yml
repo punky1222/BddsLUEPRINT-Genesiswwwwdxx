@@ -1,4 +1,4 @@
-name: Build Genesis ROM (SGDK auto-detect)ss
+name: Build Genesis ROM (SGDK auto-detect)
 
 on:
   push:
